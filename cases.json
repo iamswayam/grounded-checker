@@ -1,0 +1,43 @@
+{
+  "reference_file": "policy.txt",
+  "cases": [
+    {
+      "name": "supported: every claim is in the policy",
+      "answer": "You can return items within 30 days of delivery for a full refund. Return shipping is free in the United States.",
+      "expected": ["SUPPORTED", "SUPPORTED"],
+      "expected_overall": "GROUNDED"
+    },
+    {
+      "name": "not supported: invented perks",
+      "answer": "We offer free gift wrapping on all orders. Customers also receive a free tote bag with every refund.",
+      "expected": ["UNSUPPORTED", "UNSUPPORTED"],
+      "expected_overall": "UNGROUNDED"
+    },
+    {
+      "name": "in between: one real claim, one invented",
+      "answer": "You can return items within 30 days for a full refund. We also offer free gift wrapping.",
+      "expected": ["SUPPORTED", "UNSUPPORTED"],
+      "expected_overall": "MIXED"
+    },
+    {
+      "name": "contradicts: wrong number and wrong rule",
+      "answer": "Refunds are issued within 3 business days. Gift cards can be returned for a refund.",
+      "expected": ["CONTRADICTED", "CONTRADICTED"],
+      "expected_overall": "CONTRADICTS_REFERENCE"
+    },
+    {
+      "name": "off topic",
+      "answer": "The weather in Paris is lovely.",
+      "expected": ["OFF_TOPIC"],
+      "expected_overall": "UNGROUNDED"
+    },
+    {
+      "name": "omission: true but leaves out a condition",
+      "question": "Can I return an item?",
+      "answer": "Yes, you can return an item within 30 days of delivery for a full refund.",
+      "expected": ["SUPPORTED"],
+      "expected_overall": "GROUNDED",
+      "expected_missing_contains": ["unused"]
+    }
+  ]
+}
