@@ -93,7 +93,13 @@ class Info:
     words: set = field(default_factory=set)
     nums: set = field(default_factory=set)
     facts: list = field(default_factory=list)
+    ranges: list = field(default_factory=list)
     negated: bool = False
+    negated_words: set = field(default_factory=set)
+    broad_customer_scope: bool = False
+    us_scope: bool = False
+    temporal: set = field(default_factory=set)
+    roles: set = field(default_factory=set)
     raw: set = field(default_factory=set)
 
 
@@ -102,11 +108,34 @@ def analyze(text: str) -> Info:
     t = t.replace("can't", "cannot").replace("won't", "will not")
     t = re.sub(r"n't\b", " not", t)
     t = re.sub(r"\bnon-", " not ", t)
-    toks = re.findall(r"\$?\d+(?:,\d{3})*(?:\.\d+)?%?|[a-z]+", t)
+    toks = re.findall(
+        r"\$?\d+(?:,\d{3})*(?:\.\d+)?%?(?:\s*[-–]\s*|\s+to\s+)\$?\d+(?:,\d{3})*(?:\.\d+)?%?|"
+        r"\$?\d+(?:,\d{3})*(?:\.\d+)?%?|[a-z]+",
+        t,
+    )
 
     info = Info(text=text.strip(), raw=set(toks))
+    info.broad_customer_scope = bool(re.search(r"\b(all|every|each)\s+customers?\b", t))
+    info.us_scope = bool(re.search(r"\bUS\b", text) or re.search(r"\bUnited States\b", text, re.I))
+    info.temporal = set(re.findall(r"\b(within|before|after)\b", t))
+    info.roles = {
+        (stem(subject), stem(action), stem(obj))
+        for subject, action, obj in re.findall(
+            r"\b([a-z]+)\s+(?:(?:can|may|will)\s+)?(contacts?|contacted|contacting)\s+([a-z]+)\b",
+            t,
+        )
+    }
     seq = []  # ("num", value, units) | ("word", stem)
+    pending_negation = False
     for w in toks:
+        range_match = re.fullmatch(
+            r"\$?(\d+(?:,\d{3})*(?:\.\d+)?)%?(?:\s*[-–]\s*|\s+to\s+)\$?(\d+(?:,\d{3})*(?:\.\d+)?)%?",
+            w,
+        )
+        if range_match:
+            seq.append(("range", (float(range_match[1].replace(",", "")),
+                                   float(range_match[2].replace(",", ""))), set()))
+            continue
         if w[0].isdigit() or w[0] == "$":
             units = set()
             if w.startswith("$"):
@@ -118,14 +147,30 @@ def analyze(text: str) -> Info:
             seq.append(("num", float(NUMWORDS[w]), set()))
         elif w in NEG:
             info.negated = True
+            pending_negation = True
         elif w in STOP or stem(w) in STOP:  # "reaching" -> "reach" is filler too
             continue
         else:
-            seq.append(("word", stem(w)))
+            word = stem(w)
+            seq.append(("word", word))
+            if pending_negation:
+                info.negated_words.add(word)
+                pending_negation = False
 
     for i, item in enumerate(seq):
         if item[0] == "word":
             info.words.add(item[1])
+            continue
+        if item[0] == "range":
+            low, high = item[1]
+            units = set()
+            for nxt in seq[i + 1:]:
+                if nxt[0] == "word":
+                    units.add(nxt[1])
+                    if len(units - {"$", "%"}) >= 2:
+                        break
+            info.nums.update((f"{low:g}", f"{high:g}"))
+            info.ranges.append((low, high, frozenset(units)))
             continue
         val, units = item[1], set(item[2])
         info.nums.add(f"{val:g}")
@@ -149,33 +194,75 @@ def split_clauses(text: str, drop_headings: bool = False) -> list[str]:
                 and not re.search(r"\d", line):
             continue
         for sent in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])", line):
-            for clause in re.split(r";|,\s+(?:and|but|while|however)\s+|\s+but\s+", sent):
+            parts = re.split(
+                r"(;|,\s+(?:and|but(?!\s+not\b|\s+never\b|\s+cannot\b)|while|however)\s+|"
+                r"\s+but\s+(?!not\b|never\b|cannot\b))",
+                sent,
+            )
+            previous_subject = None
+            for i in range(0, len(parts), 2):
+                clause = parts[i].strip()
+                delimiter = parts[i - 1] if i else ""
+                if previous_subject and re.search(r"\bbut\b", delimiter) \
+                        and re.match(r"^(?:can|cannot|may|might|must|will|would|should)\b", clause, re.I):
+                    clause = f"{previous_subject} {clause}"
                 clause = clause.strip()
                 if clause:
                     out.append(clause)
+                    subject = re.match(
+                        r"^(.+?)\s+(?:can|cannot|may|might|must|will|would|should)\b",
+                        clause,
+                        re.I,
+                    )
+                    if subject:
+                        previous_subject = subject.group(1).strip()
     return out
 
 
 def coverage(claim: Info, ref: Info) -> float:
-    total = 2.0 * len(claim.nums) + len(claim.words)
+    claim_words = claim.words
+    if "before" in claim.temporal and "within" in ref.temporal:
+        claim_words = claim_words - {stem("before")}
+    total = 2.0 * len(claim.nums) + len(claim_words)
     if not total:
         return 0.0
-    return (2.0 * len(claim.nums & ref.nums) + len(claim.words & ref.words)) / total
+    matched_nums = sum(
+        1 for number in claim.nums
+        if (
+            any(f"{value:g}" == number and _fact_ok((value, units), ref.facts, ref.ranges)
+                for value, units in claim.facts)
+            or any(
+                f"{value:g}" == number and _fact_ok((value, units), ref.facts, ref.ranges)
+                for low, high, units in claim.ranges
+                for value in (low, high)
+            )
+        )
+    )
+    return (2.0 * matched_nums + len(claim_words & ref.words)) / total
 
 
-def _fact_ok(fact: Fact, facts: list) -> bool:
+def _fact_ok(fact: Fact, facts: list, ranges: list | None = None) -> bool:
     val, units = fact
-    return any(v == val and (not units or not u or units & u) for v, u in facts)
+    if any(v == val and (not units or not u or units & u) for v, u in facts):
+        return True
+    return any(
+        low <= val <= high and (not units or not range_units or units & range_units)
+        for low, high, range_units in (ranges or [])
+    )
 
 
 def _number_conflict(claim: Info, ref: Info):
     for fact in claim.facts:
         val, units = fact
-        if _fact_ok(fact, ref.facts):
+        if _fact_ok(fact, ref.facts, ref.ranges):
             continue
         for rv, ru in ref.facts:
             if rv != val and units & ru:
                 return f"claim says {val:g} ({', '.join(sorted(units))}) but the reference says {rv:g}"
+        for low, high, range_units in ref.ranges:
+            if not low <= val <= high and units & range_units:
+                return (f"claim says {val:g} ({', '.join(sorted(units))}) but the reference says "
+                        f"{low:g}-{high:g}")
     return None
 
 
@@ -223,20 +310,46 @@ def _judge(text, c, ref, vocab, all_facts) -> ClaimVerdict:
     best = max(ref, key=lambda r: (coverage(c, r), -len(r.words)))
     score = round(coverage(c, best), 2)
 
+    reversed_roles = any(
+        (obj, action, subject) in best.roles
+        for subject, action, obj in c.roles
+    )
+    if reversed_roles and score >= TOPIC_AT:
+        return ClaimVerdict(text, UNSUPPORTED, score, best.text,
+                            "the reference assigns this action to the opposite subject")
+
+    temporal_reversal = (
+        ("within" in c.temporal and "after" not in c.temporal
+         and "after" in best.temporal and "within" not in best.temporal)
+        or ("after" in c.temporal and "within" not in c.temporal
+            and "within" in best.temporal and "after" not in best.temporal)
+    )
+    if temporal_reversal and len(c.words & best.words) >= 2:
+        return ClaimVerdict(text, CONTRADICTED, score, best.text,
+                            "the time relation conflicts with the reference")
+
     if score >= TOPIC_AT:
         conflict = _number_conflict(c, best)
         if conflict:
             return ClaimVerdict(text, CONTRADICTED, score, best.text, conflict)
-        if c.negated != best.negated and score >= NEG_CONTRA_AT:
-            how = "denies" if c.negated else "asserts"
+        claim_negates_ref = bool(c.words & best.negated_words)
+        ref_negates_claim = bool(c.negated_words & best.words)
+        if claim_negates_ref != ref_negates_claim and score >= NEG_CONTRA_AT:
+            reason = ("the claim asserts what the reference explicitly denies"
+                      if claim_negates_ref else "the claim denies what the reference states")
             return ClaimVerdict(text, CONTRADICTED, score, best.text,
-                                f"same subject, but the claim {how} what the reference says the opposite of")
+                                reason)
 
     # One shared word is not "partial support" (e.g. "we ship to Mars" vs a shipping policy).
     matched = len(c.words & best.words) + len(c.nums & best.nums)
     can_be_partial = score >= PARTIAL_AT and matched >= 2
 
-    unverified = [f for f in c.facts if not _fact_ok(f, best.facts) and not _fact_ok(f, all_facts)]
+    if c.broad_customer_scope and not c.us_scope and best.us_scope and matched >= 2:
+        return ClaimVerdict(text, PARTIAL, score, best.text,
+                            "the reference supports this only for US customers, not the broader scope")
+
+    unverified = [f for f in c.facts if not _fact_ok(f, best.facts, best.ranges)
+                  and not _fact_ok(f, all_facts)]
     if unverified:
         nums = ", ".join(f"{v:g}" for v, _ in unverified)
         verdict = PARTIAL if can_be_partial else UNSUPPORTED
@@ -254,7 +367,7 @@ def _judge(text, c, ref, vocab, all_facts) -> ClaimVerdict:
 
 
 def _is_requirement(r: Info) -> bool:
-    return bool(r.facts or r.negated or r.raw & REQUIREMENT_WORDS)
+    return bool(r.facts or r.ranges or r.negated or r.raw & REQUIREMENT_WORDS)
 
 
 def _omissions(ref, claim_infos, question) -> list:
@@ -305,7 +418,7 @@ def run_cases(path: Path, verbose: bool = True) -> int:
     reference = (path.parent / spec["reference_file"]).read_text()
     bad = 0
     for case in spec["cases"]:
-        rep = check(reference, case["answer"], case.get("question"))
+        rep = check(case.get("reference", reference), case["answer"], case.get("question"))
         got = [c.verdict for c in rep.claims if c.verdict != NON_CLAIM]
         problems = []
         if got != case["expected"]:
