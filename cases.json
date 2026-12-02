@@ -14,9 +14,16 @@
       "expected_overall": "UNGROUNDED"
     },
     {
-      "name": "in between: one real claim, one invented",
+      "name": "mixed: one real claim, one invented",
       "answer": "You can return items within 30 days for a full refund. We also offer free gift wrapping.",
       "expected": ["SUPPORTED", "UNSUPPORTED"],
+      "expected_overall": "MIXED"
+    },
+    {
+      "name": "partial: broader customer scope than the policy",
+      "reference": "US customers receive free return shipping.",
+      "answer": "All customers receive free return shipping.",
+      "expected": ["PARTIAL"],
       "expected_overall": "MIXED"
     },
     {
